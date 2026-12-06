@@ -176,7 +176,7 @@ class LLMWrapper:
             latency_ms=latency_ms,
             finish_reason=result["finish_reason"],
         )
-        self.cache.set(cache_key, result)
+        self._cache_if_complete(cache_key, result)
         return {**result, "cache_hit": False}
 
     def complete_stream(
@@ -191,11 +191,12 @@ class LLMWrapper:
 
         Cache hits replay the cached estimation as a single chunk so the client UX
         stays consistent. Cache misses stream live and the full text is cached
-        once the stream finishes.
+        once the stream finishes, unless it is truncated or empty (see
+        ``_cache_if_complete``).
 
         When the stream is exhausted the generator *returns* a metrics dict
         (``model``, ``provider``, ``input_tokens``, ``output_tokens``,
-        ``latency_ms``, ``cache_hit``), available to callers as
+        ``latency_ms``, ``finish_reason``, ``cache_hit``), available to callers as
         ``StopIteration.value``. Token counts are ``None`` when the provider did
         not report usage for the stream.
         """
@@ -222,6 +223,7 @@ class LLMWrapper:
                 "input_tokens": cached_usage.get("input_tokens"),
                 "output_tokens": cached_usage.get("output_tokens"),
                 "latency_ms": int((time.perf_counter() - t0) * 1000),
+                "finish_reason": cached.get("finish_reason", "stop"),
                 "cache_hit": True,
             }
 
@@ -248,12 +250,18 @@ class LLMWrapper:
         model_used = model_override or self.primary_model
         input_tokens: int | None = None
         output_tokens: int | None = None
+        # LiteLLM reports finish_reason on its own chunk near the end (before the
+        # usage chunk), so keep the last non-empty value seen.
+        finish_reason: str | None = None
         try:
             response = self._dispatch(model_override=model_override, **kwargs)
             for chunk in response:
                 chunk_model = getattr(chunk, "model", None)
                 if isinstance(chunk_model, str) and chunk_model:
                     model_used = chunk_model
+                chunk_finish = _extract_finish_reason(chunk)
+                if chunk_finish:
+                    finish_reason = chunk_finish
                 usage = getattr(chunk, "usage", None)
                 if usage is not None:
                     input_tokens = getattr(usage, "prompt_tokens", None)
@@ -276,24 +284,27 @@ class LLMWrapper:
         rendered = "".join(full_text)
         model_used = _normalise_model_name(model_used)
         provider = _provider_from_model(model_used)
+        # Same default as _normalise_response() for providers that don't report it.
+        finish_reason = finish_reason or "stop"
         log.info(
             "llm_stream_completed",
             model=model_used,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             latency_ms=latency_ms,
+            finish_reason=finish_reason,
             chars=len(rendered),
         )
 
         tokens_in = input_tokens or 0
         tokens_out = output_tokens or 0
-        self.cache.set(
+        self._cache_if_complete(
             cache_key,
             {
                 "estimation": rendered,
                 "model": model_used,
                 "provider": provider,
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
                 "usage": {
                     "input_tokens": tokens_in,
                     "output_tokens": tokens_out,
@@ -309,12 +320,34 @@ class LLMWrapper:
             "input_tokens": input_tokens,
             "output_tokens": output_tokens,
             "latency_ms": latency_ms,
+            "finish_reason": finish_reason,
             "cache_hit": False,
         }
 
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _cache_if_complete(self, cache_key: str, result: dict[str, Any]) -> None:
+        """Cache only complete answers.
+
+        A truncated (``finish_reason != "stop"``, e.g. ``"length"`` when
+        ``max_tokens`` is hit) or empty answer would otherwise be replayed as
+        if it were valid for the whole TTL. LiteLLM maps provider-specific
+        reasons to OpenAI names (Anthropic ``end_turn`` -> ``stop``,
+        ``max_tokens`` -> ``length``), so one check covers every provider.
+        """
+        reason = _cache_skip_reason(result)
+        if reason:
+            log.warning(
+                "cache_skipped",
+                reason=reason,
+                finish_reason=result.get("finish_reason"),
+                model=result.get("model"),
+                key_prefix=cache_key[:24],
+            )
+            return
+        self.cache.set(cache_key, result)
 
     def _build_call_kwargs(
         self,
@@ -406,6 +439,24 @@ class LLMWrapper:
             "latency_ms": latency_ms,
             "cost_usd": _estimate_cost(model, input_tokens, output_tokens),
         }
+
+
+def _cache_skip_reason(result: dict[str, Any]) -> str | None:
+    """Return why ``result`` must not be cached, or ``None`` if it is cacheable."""
+    if result.get("finish_reason") != "stop":
+        return "incomplete_output"
+    if not (result.get("estimation") or "").strip():
+        return "empty_output"
+    return None
+
+
+def _extract_finish_reason(chunk: Any) -> str | None:
+    """Pull the finish_reason out of a LiteLLM streaming chunk, if present."""
+    try:
+        reason = chunk.choices[0].finish_reason
+    except (AttributeError, IndexError):
+        return None
+    return reason.lower() if isinstance(reason, str) and reason else None
 
 
 def _extract_delta(chunk: Any) -> str:

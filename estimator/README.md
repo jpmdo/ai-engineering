@@ -93,7 +93,7 @@ Con el servicio corriendo, accede a la documentacion Swagger UI en:
 A partir de la Sesion 3 el servicio incorpora una capa de wrapper sobre el LLM que anade:
 
 - **Fallback de proveedor** (LiteLLM Router) — si el modelo primario falla, se intenta el secundario
-- **Cache exact-match** en Redis — la misma transcripcion no vuelve a pagar tokens
+- **Cache exact-match** en Redis — la misma transcripcion no vuelve a pagar tokens. Solo se guardan respuestas completas: las truncadas por `max_tokens` o vacias no se cachean
 - **Streaming SSE** — endpoint `POST /api/v1/estimate/stream` que emite los tokens segun llegan
 - **UI Streamlit** — cliente real que consume el endpoint SSE
 

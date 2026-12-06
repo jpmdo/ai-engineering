@@ -278,3 +278,106 @@ def test_complete_dispatches_to_primary_group(wrapper: LLMWrapper) -> None:
     with patch.object(wrapper.router, "completion", return_value=fake) as mocked:
         wrapper.complete(system_prompt="sys", user_message="route-me", max_tokens=4000)
     assert mocked.call_args.kwargs["model"] == PRIMARY_GROUP
+
+
+# ---------------------------------------------------------------------------
+# Cache quality: only complete answers are cached
+# ---------------------------------------------------------------------------
+
+
+def _cached_keys(w: LLMWrapper) -> list[str]:
+    return list(w.cache.redis.scan_iter("estimation:*"))
+
+
+def _complete(w: LLMWrapper) -> dict:
+    return w.complete(system_prompt="sys", user_message="usr", max_tokens=4000)
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "content"),
+    [
+        ("length", "a truncated estimation that stops mid-"),  # hit max_tokens
+        ("content_filter", "partial"),
+        ("stop", ""),
+        ("stop", "   \n "),
+    ],
+)
+def test_complete_does_not_cache_incomplete_or_empty_answers(
+    wrapper: LLMWrapper, finish_reason: str, content: str
+) -> None:
+    fake = _fake_completion(model="gpt-4o-mini", content=content)
+    fake.choices[0].finish_reason = finish_reason
+    with patch.object(wrapper.router, "completion", return_value=fake) as mocked:
+        first = _complete(wrapper)
+        second = _complete(wrapper)
+    # The caller still gets the answer (and its finish_reason), it just isn't cached.
+    assert first["estimation"] == content
+    assert first["finish_reason"] == finish_reason
+    assert second["cache_hit"] is False
+    assert mocked.call_count == 2
+    assert _cached_keys(wrapper) == []
+
+
+def test_complete_caches_complete_answers(wrapper: LLMWrapper) -> None:
+    fake = _fake_completion(model="gpt-4o-mini", content="a full estimation")
+    with patch.object(wrapper.router, "completion", return_value=fake) as mocked:
+        _complete(wrapper)
+        second = _complete(wrapper)
+    assert mocked.call_count == 1
+    assert second["cache_hit"] is True
+    assert len(_cached_keys(wrapper)) == 1
+
+
+def _stream_chunks(finish_reason: str | None, text: str = "Hello world") -> list:
+    """Shaped like LiteLLM's stream: text deltas, then a finish_reason chunk."""
+    return [
+        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=text))]),
+        SimpleNamespace(
+            choices=[
+                SimpleNamespace(delta=SimpleNamespace(content=None), finish_reason=finish_reason)
+            ]
+        ),
+    ]
+
+
+def _stream(w: LLMWrapper):
+    return _drain(w.complete_stream(system_prompt="sys", user_message="usr", max_tokens=4000))
+
+
+def test_complete_stream_does_not_cache_truncated_answer(wrapper: LLMWrapper) -> None:
+    with patch.object(wrapper.router, "completion", return_value=iter(_stream_chunks("length"))):
+        emitted, metrics = _stream(wrapper)
+    assert "".join(emitted) == "Hello world"
+    assert metrics["finish_reason"] == "length"
+    assert _cached_keys(wrapper) == []
+
+    # The next identical request goes to the LLM again instead of replaying it.
+    with patch.object(
+        wrapper.router, "completion", return_value=iter(_stream_chunks("stop"))
+    ) as mocked:
+        _, metrics = _stream(wrapper)
+    assert mocked.call_count == 1
+    assert metrics["cache_hit"] is False
+
+
+def test_complete_stream_does_not_cache_empty_answer(wrapper: LLMWrapper) -> None:
+    with patch.object(wrapper.router, "completion", return_value=iter(_stream_chunks("stop", ""))):
+        emitted, _ = _stream(wrapper)
+    assert emitted == []
+    assert _cached_keys(wrapper) == []
+
+
+def test_complete_stream_caches_complete_answer_with_real_finish_reason(
+    wrapper: LLMWrapper,
+) -> None:
+    with patch.object(wrapper.router, "completion", return_value=iter(_stream_chunks("stop"))):
+        _, metrics = _stream(wrapper)
+    assert metrics["finish_reason"] == "stop"
+    assert len(_cached_keys(wrapper)) == 1
+
+    with patch.object(wrapper.router, "completion") as router_call:
+        replayed, cached_metrics = _stream(wrapper)
+    assert router_call.call_count == 0
+    assert "".join(replayed) == "Hello world"
+    assert cached_metrics["cache_hit"] is True
+    assert cached_metrics["finish_reason"] == "stop"
