@@ -5,7 +5,7 @@ import fakeredis
 import pytest
 
 from app.services.cache import EstimationCache
-from app.services.llm_wrapper import LLMWrapper, _estimate_cost
+from app.services.llm_wrapper import FALLBACK_GROUP, PRIMARY_GROUP, LLMWrapper, _estimate_cost
 
 
 def _fake_completion(model: str, content: str = "the answer", input_tokens: int = 100, output_tokens: int = 50):
@@ -155,3 +155,126 @@ def test_complete_stream_yields_chunks_and_caches(wrapper: LLMWrapper) -> None:
         )
     assert router_call.call_count == 0
     assert "".join(replayed) == "Hello world"
+
+
+def _drain(gen):
+    """Consume a generator, returning (yielded items, return value)."""
+    items = []
+    while True:
+        try:
+            items.append(next(gen))
+        except StopIteration as stop:
+            return items, stop.value
+
+
+def test_complete_stream_returns_metrics_from_usage_chunk(wrapper: LLMWrapper) -> None:
+    """Fallback case: the Router answered with Anthropic, and usage arrives on a
+    final chunk with no choices (OpenAI-style include_usage)."""
+    model = "anthropic/claude-haiku-4-5-20251001"
+    chunks = [
+        SimpleNamespace(
+            model=model, choices=[SimpleNamespace(delta=SimpleNamespace(content="Hi"))]
+        ),
+        SimpleNamespace(
+            model=model,
+            choices=[],
+            usage=SimpleNamespace(prompt_tokens=1200, completion_tokens=300),
+        ),
+    ]
+    with patch.object(wrapper.router, "completion", return_value=iter(chunks)) as mocked:
+        emitted, metrics = _drain(
+            wrapper.complete_stream(system_prompt="sys", user_message="usr", max_tokens=4000)
+        )
+    assert mocked.call_args.kwargs["stream_options"] == {"include_usage": True}
+    assert emitted == ["Hi"]
+    assert metrics["model"] == "claude-haiku-4-5-20251001"
+    assert metrics["provider"] == "anthropic"
+    assert metrics["input_tokens"] == 1200
+    assert metrics["output_tokens"] == 300
+    assert metrics["cache_hit"] is False
+    assert isinstance(metrics["latency_ms"], int)
+
+    # The cache hit replays the text and reports the original call's tokens.
+    with patch.object(wrapper.router, "completion") as router_call:
+        replayed, cached_metrics = _drain(
+            wrapper.complete_stream(system_prompt="sys", user_message="usr", max_tokens=4000)
+        )
+    assert router_call.call_count == 0
+    assert replayed == ["Hi"]
+    assert cached_metrics["cache_hit"] is True
+    assert cached_metrics["model"] == "claude-haiku-4-5-20251001"
+    assert cached_metrics["input_tokens"] == 1200
+    assert cached_metrics["output_tokens"] == 300
+
+
+def test_complete_stream_metrics_tokens_are_none_without_usage(wrapper: LLMWrapper) -> None:
+    chunks = [SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Hi"))])]
+    with patch.object(wrapper.router, "completion", return_value=iter(chunks)):
+        _, metrics = _drain(
+            wrapper.complete_stream(system_prompt="sys", user_message="usr", max_tokens=4000)
+        )
+    assert metrics["model"] == "gpt-4o-mini"
+    assert metrics["input_tokens"] is None
+    assert metrics["output_tokens"] is None
+
+
+# ---------------------------------------------------------------------------
+# Router configuration: primary -> fallback, never load-balanced
+# These use LiteLLM's mock hooks, so they exercise the real Router without
+# network calls.
+# ---------------------------------------------------------------------------
+
+_MESSAGES = [{"role": "user", "content": "hi"}]
+
+
+def _make_wrapper(primary: str, fallback: str, **keys) -> LLMWrapper:
+    return LLMWrapper(
+        openai_api_key=keys.get("openai", "fake-openai"),
+        anthropic_api_key=keys.get("anthropic", "fake-anthropic"),
+        primary_model=primary,
+        fallback_model=fallback,
+        timeout=30,
+        num_retries=0,
+        cache=EstimationCache(fakeredis.FakeRedis(decode_responses=True), ttl=60),
+    )
+
+
+def test_router_sends_all_healthy_traffic_to_primary(wrapper: LLMWrapper) -> None:
+    """Regression: with both models in one group LiteLLM shuffled ~50/50."""
+    models = {
+        wrapper.router.completion(model=PRIMARY_GROUP, messages=_MESSAGES, mock_response="ok").model
+        for _ in range(20)
+    }
+    assert models == {"gpt-4o-mini"}
+
+
+def test_router_uses_fallback_when_primary_fails(wrapper: LLMWrapper) -> None:
+    response = wrapper.router.completion(
+        model=PRIMARY_GROUP,
+        messages=_MESSAGES,
+        mock_response="ok",
+        mock_testing_fallbacks=True,  # LiteLLM hook: force the primary to fail
+    )
+    assert response.model == "claude-haiku-4-5-20251001"
+
+
+def test_router_has_separate_groups_with_explicit_fallback(wrapper: LLMWrapper) -> None:
+    groups = {d["model_name"]: d["litellm_params"]["model"] for d in wrapper.router.model_list}
+    assert groups == {PRIMARY_GROUP: "gpt-4o-mini", FALLBACK_GROUP: "claude-haiku-4-5-20251001"}
+    assert wrapper.router.fallbacks == [{PRIMARY_GROUP: [FALLBACK_GROUP]}]
+
+
+def test_router_assigns_api_keys_by_provider_not_position() -> None:
+    """Anthropic as primary must get the Anthropic key (it used to get OpenAI's)."""
+    w = _make_wrapper(
+        "claude-haiku-4-5-20251001", "gpt-4o-mini", openai="key-openai", anthropic="key-anthropic"
+    )
+    keys = {d["model_name"]: d["litellm_params"]["api_key"] for d in w.router.model_list}
+    assert keys == {PRIMARY_GROUP: "key-anthropic", FALLBACK_GROUP: "key-openai"}
+
+
+def test_complete_dispatches_to_primary_group(wrapper: LLMWrapper) -> None:
+    fake = _fake_completion(model="gpt-4o-mini")
+    with patch.object(wrapper.router, "completion", return_value=fake) as mocked:
+        wrapper.complete(system_prompt="sys", user_message="route-me", max_tokens=4000)
+    assert mocked.call_args.kwargs["model"] == PRIMARY_GROUP

@@ -10,11 +10,12 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
-    # --- Session 2 fields (kept for backwards compatibility with the live demos) ---
+    # --- Provider credentials and app settings ---
+    # LLM_PROVIDER / LLM_MODEL were removed: the LiteLLM wrapper picks the provider
+    # from PRIMARY_MODEL / FALLBACK_MODEL. Old .env files that still set them keep
+    # working because extra="ignore".
     OPENAI_API_KEY: str | None = None
     ANTHROPIC_API_KEY: str | None = None
-    LLM_PROVIDER: Literal["openai", "anthropic"] = "anthropic"
-    LLM_MODEL: str = "claude-haiku-4-5"
     APP_ENV: Literal["development", "staging", "production"] = "development"
     LOG_LEVEL: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "DEBUG"
 

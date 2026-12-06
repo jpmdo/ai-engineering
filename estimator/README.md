@@ -67,7 +67,9 @@ estimator/
 │   ├── routers/
 │   │   └── estimations.py  # Endpoint POST /api/v1/estimate
 │   ├── services/
-│   │   └── llm_service.py  # Logica de negocio, llamadas al LLM
+│   │   ├── llm_service.py  # Orquestacion: prompt, preprocesado, llamada al LLM
+│   │   ├── llm_wrapper.py  # Abstraccion de proveedor (LiteLLM): fallback, cache, coste, logs
+│   │   └── cache.py        # Cache exact-match en Redis
 │   ├── schemas/
 │   │   └── estimation.py   # Modelos Pydantic (request/response)
 │   └── context/
@@ -94,6 +96,17 @@ A partir de la Sesion 3 el servicio incorpora una capa de wrapper sobre el LLM q
 - **Cache exact-match** en Redis — la misma transcripcion no vuelve a pagar tokens
 - **Streaming SSE** — endpoint `POST /api/v1/estimate/stream` que emite los tokens segun llegan
 - **UI Streamlit** — cliente real que consume el endpoint SSE
+
+### Configurar los modelos
+
+En `.env`:
+
+```bash
+PRIMARY_MODEL=gpt-4o-mini                  # recibe todas las peticiones
+FALLBACK_MODEL=claude-haiku-4-5-20251001   # solo responde si el primario falla tras LLM_RETRIES reintentos
+```
+
+El proveedor (y la API key que se usa) se deduce del nombre del modelo, asi que cualquiera de los dos puede ser el primario. Configura ambas API keys para que el fallback funcione. El campo `model` de la peticion llama a ese modelo directamente, sin fallback.
 
 ### Arrancar la stack completa
 

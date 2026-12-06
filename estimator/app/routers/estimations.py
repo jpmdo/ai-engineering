@@ -1,12 +1,17 @@
 import asyncio
+import json
 from collections.abc import AsyncIterator
+from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException
 from sse_starlette.sse import EventSourceResponse
 
+from app.context.examples import select_examples
 from app.dependencies import get_llm_wrapper
 from app.schemas.estimation import (
+    CAGContextResponse,
+    CAGExample,
     EstimationRequest,
     EstimationResponse,
     StreamEstimationRequest,
@@ -23,6 +28,20 @@ from app.services.llm_wrapper import LLMWrapper
 log = structlog.get_logger()
 
 router = APIRouter(prefix="/api/v1", tags=["estimations"])
+
+# Prompt knobs for the streaming path. The stream endpoint does not expose them,
+# so it always uses the defaults; GET /context reads the same options so the UI
+# shows exactly the prompt the LLM receives.
+STREAM_PROMPT_OPTIONS = GenerationOptions()
+
+
+def _stream_system_prompt() -> str:
+    opts = STREAM_PROMPT_OPTIONS
+    return build_system_prompt(
+        example_format=opts.example_format,
+        num_examples=opts.num_examples,
+        use_examples=opts.use_examples,
+    )
 
 
 @router.post("/estimate", response_model=EstimationResponse)
@@ -64,8 +83,12 @@ async def create_estimation_stream(
     two-phase preprocessing and structural validation, since both fight the UX
     benefit of streaming (intermediate phase 1 tokens would leak; validation
     only makes sense over the complete text).
+
+    Events: ``token`` (text chunk), then ``metrics`` (JSON with model, tokens,
+    latency and cache_hit for the call), then ``done``. ``error`` replaces the
+    rest if the call fails.
     """
-    system_prompt = build_system_prompt()
+    system_prompt = _stream_system_prompt()
 
     async def event_generator() -> AsyncIterator[dict]:
         loop = asyncio.get_running_loop()
@@ -75,11 +98,14 @@ async def create_estimation_stream(
             model_override=request.model,
             max_tokens=request.max_tokens,
         )
+        # complete_stream() returns its metrics dict when exhausted (StopIteration.value).
+        result: dict[str, Any] = {}
 
         def _next_chunk() -> str | None:
             try:
                 return next(chunks)
-            except StopIteration:
+            except StopIteration as stop:
+                result["metrics"] = stop.value
                 return None
             except Exception as exc:  # noqa: BLE001 — surface as SSE error event
                 log.error("estimate_stream_failed", error=str(exc), error_type=type(exc).__name__)
@@ -92,8 +118,32 @@ async def create_estimation_stream(
                     break
                 if chunk:
                     yield {"event": "token", "data": chunk}
+            if result.get("metrics"):
+                yield {"event": "metrics", "data": json.dumps(result["metrics"])}
             yield {"event": "done", "data": "[DONE]"}
         except Exception as exc:  # noqa: BLE001
             yield {"event": "error", "data": str(exc)}
 
     return EventSourceResponse(event_generator())
+
+
+@router.get("/context", response_model=CAGContextResponse)
+async def get_cag_context() -> CAGContextResponse:
+    """Return the system prompt and CAG examples used by POST /estimate/stream."""
+    opts = STREAM_PROMPT_OPTIONS
+    examples = select_examples(opts.num_examples) if opts.use_examples else []
+    return CAGContextResponse(
+        system_prompt=_stream_system_prompt(),
+        example_format=opts.example_format,
+        examples=[
+            CAGExample(
+                title=ex.title,
+                meeting_summary=ex.meeting_summary,
+                total_hours=ex.total_hours,
+                total_cost=ex.total_cost,
+                duration_weeks=ex.duration_weeks,
+                estimation_markdown=ex.estimation_markdown,
+            )
+            for ex in examples
+        ],
+    )

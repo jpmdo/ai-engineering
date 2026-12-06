@@ -1,16 +1,20 @@
-from collections.abc import Iterator
+import json
+from collections.abc import Generator
 
 from fastapi.testclient import TestClient
 
+from app.context.examples import CANONICAL_EXAMPLES
 from app.dependencies import get_llm_wrapper
 from app.main import app
 
 
 class _StubWrapper:
-    """Minimal stand-in for LLMWrapper that yields canned chunks."""
+    """Minimal stand-in for LLMWrapper that yields canned chunks and returns
+    ``metrics`` when exhausted, like the real ``complete_stream``."""
 
-    def __init__(self, chunks: list[str]) -> None:
+    def __init__(self, chunks: list[str], metrics: dict | None = None) -> None:
         self._chunks = chunks
+        self._metrics = metrics
         self.calls: list[dict] = []
 
     def complete_stream(
@@ -20,7 +24,7 @@ class _StubWrapper:
         user_message: str,
         model_override: str | None,
         max_tokens: int,
-    ) -> Iterator[str]:
+    ) -> Generator[str, None, dict | None]:
         self.calls.append(
             {
                 "system_prompt": system_prompt,
@@ -31,6 +35,22 @@ class _StubWrapper:
         )
         for chunk in self._chunks:
             yield chunk
+        return self._metrics
+
+
+def _parse_sse(body: str) -> list[tuple[str, str]]:
+    """Split an SSE body into (event, data) pairs, joining multi-line data."""
+    events: list[tuple[str, str]] = []
+    for block in body.replace("\r\n", "\n").split("\n\n"):
+        event, data = "message", []
+        for line in block.split("\n"):
+            if line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                data.append(line[6:] if line.startswith("data: ") else line[5:])
+        if data:
+            events.append((event, "\n".join(data)))
+    return events
 
 
 def test_stream_endpoint_emits_token_and_done_events() -> None:
@@ -92,5 +112,74 @@ def test_stream_endpoint_rejects_short_transcription() -> None:
                 json={"transcription": "too short"},
             )
         assert response.status_code == 422
+    finally:
+        app.dependency_overrides.pop(get_llm_wrapper, None)
+
+
+def test_stream_endpoint_emits_metrics_event_before_done() -> None:
+    metrics = {
+        "model": "gpt-4o-mini",
+        "provider": "openai",
+        "input_tokens": 1200,
+        "output_tokens": 300,
+        "latency_ms": 2500,
+        "cache_hit": False,
+    }
+    stub = _StubWrapper(chunks=["Hello"], metrics=metrics)
+    app.dependency_overrides[get_llm_wrapper] = lambda: stub
+    try:
+        with TestClient(app) as client:
+            with client.stream(
+                "POST",
+                "/api/v1/estimate/stream",
+                json={"transcription": "x" * 60},
+            ) as response:
+                body = b"".join(response.iter_bytes()).decode()
+        events = _parse_sse(body)
+        names = [name for name, _ in events]
+        assert names == ["token", "metrics", "done"]
+        assert json.loads(events[1][1]) == metrics
+    finally:
+        app.dependency_overrides.pop(get_llm_wrapper, None)
+
+
+def test_stream_endpoint_omits_metrics_event_when_wrapper_returns_none() -> None:
+    stub = _StubWrapper(chunks=["Hello"], metrics=None)
+    app.dependency_overrides[get_llm_wrapper] = lambda: stub
+    try:
+        with TestClient(app) as client:
+            with client.stream(
+                "POST",
+                "/api/v1/estimate/stream",
+                json={"transcription": "x" * 60},
+            ) as response:
+                body = b"".join(response.iter_bytes()).decode()
+        assert [name for name, _ in _parse_sse(body)] == ["token", "done"]
+    finally:
+        app.dependency_overrides.pop(get_llm_wrapper, None)
+
+
+def test_context_endpoint_matches_prompt_sent_by_stream_endpoint() -> None:
+    """The sidebar must show exactly the prompt the LLM receives."""
+    stub = _StubWrapper(chunks=["ok"])
+    app.dependency_overrides[get_llm_wrapper] = lambda: stub
+    try:
+        with TestClient(app) as client:
+            context = client.get("/api/v1/context")
+            with client.stream(
+                "POST",
+                "/api/v1/estimate/stream",
+                json={"transcription": "x" * 60},
+            ) as response:
+                b"".join(response.iter_bytes())
+        assert context.status_code == 200
+        data = context.json()
+        assert data["system_prompt"] == stub.calls[0]["system_prompt"]
+        assert data["example_format"] == "markdown"
+        titles = [ex["title"] for ex in data["examples"]]
+        assert titles == [ex.title for ex in CANONICAL_EXAMPLES[: len(titles)]]
+        assert len(titles) == 3
+        for ex in data["examples"]:
+            assert ex["estimation_markdown"] in data["system_prompt"]
     finally:
         app.dependency_overrides.pop(get_llm_wrapper, None)

@@ -31,7 +31,9 @@ class EstimationRequest(BaseModel):
     )
     model: str | None = Field(
         default=None,
-        description="Override the default LLM_MODEL for this request",
+        description=(
+            "Call this model directly for this request (bypasses PRIMARY_MODEL and the fallback)"
+        ),
     )
     max_tokens: int = Field(
         default=4000,
@@ -107,3 +109,24 @@ class StreamEstimationRequest(BaseModel):
     transcription: str = Field(..., min_length=50, description="Meeting transcription text")
     model: str | None = Field(default=None, description="Override the default model")
     max_tokens: int = Field(default=4000, gt=0, le=16000)
+
+
+class CAGExample(BaseModel):
+    """One reference estimation injected into the system prompt as static context."""
+
+    title: str
+    meeting_summary: str
+    total_hours: int
+    total_cost: int
+    duration_weeks: int
+    estimation_markdown: str
+
+
+class CAGContextResponse(BaseModel):
+    """Read-only view of the prompt the streaming endpoint sends to the LLM."""
+
+    system_prompt: str = Field(..., description="Full system prompt, examples included")
+    example_format: ExampleFormat
+    examples: list[CAGExample] = Field(
+        ..., description="Canonical examples injected into the system prompt (CAG context)"
+    )
