@@ -152,6 +152,16 @@ uv run streamlit run streamlit_app.py
 
 La URL del backend se lee de `ESTIMATOR_API_BASE_URL` (default `http://localhost:8000`).
 
+### Trazabilidad
+
+Cada peticion lleva un `X-Request-ID` (lo envia el cliente o lo genera la API) que se devuelve en la respuesta y aparece en **todas** las lineas de log de esa peticion (cache, llamada al LLM, errores). Streamlit lo muestra en la barra lateral. Para ver todo lo que paso en una peticion:
+
+```bash
+docker compose logs estimator | grep <request_id>
+```
+
+`LOG_LEVEL` (`DEBUG` | `INFO` | `WARNING` | `ERROR`) filtra los eventos por debajo de ese nivel.
+
 ---
 
 > Este proyecto forma parte del **Master en AI Engineering** y servira como base para evolucionar hacia una arquitectura RAG con base de datos vectorial en modulos posteriores.

@@ -8,13 +8,16 @@ text on every chunk). The endpoint URL is read from ``ESTIMATOR_API_BASE_URL``
 local uvicorn or against docker-compose.
 
 The sidebar shows the CAG context the model is using (``GET /api/v1/context``)
-and the metrics of the last call (the ``metrics`` SSE event).
+and the metrics of the last call (the ``metrics`` SSE event). Each call sends an
+``X-Request-ID`` header; the API tags all its logs for that call with it, so the
+ID shown in the sidebar finds them with a single grep.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import uuid
 from collections.abc import Iterator
 from typing import Any
 
@@ -36,7 +39,9 @@ st.caption(
 )
 
 
-def stream_estimation(transcription: str, metrics: dict[str, Any]) -> Iterator[str]:
+def stream_estimation(
+    transcription: str, metrics: dict[str, Any], request_id: str
+) -> Iterator[str]:
     """POST to the SSE endpoint and yield text chunks as they arrive.
 
     Per the SSE spec, a single message with internal newlines is serialised as
@@ -52,7 +57,7 @@ def stream_estimation(transcription: str, metrics: dict[str, Any]) -> Iterator[s
         STREAM_ENDPOINT,
         json=payload,
         timeout=httpx.Timeout(120.0, connect=10.0),
-        headers={"Accept": "text/event-stream"},
+        headers={"Accept": "text/event-stream", "X-Request-ID": request_id},
     ) as response:
         if response.is_error:
             # Streaming responses are not read automatically; read the body so
@@ -128,6 +133,8 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "last_metrics" not in st.session_state:
     st.session_state.last_metrics = None
+if "last_request_id" not in st.session_state:
+    st.session_state.last_request_id = None
 
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
@@ -139,18 +146,21 @@ if prompt := st.chat_input("Paste your meeting transcription here..."):
         st.markdown(prompt)
 
     st.session_state.last_metrics = None
+    request_id = uuid.uuid4().hex
+    st.session_state.last_request_id = request_id
     call_metrics: dict[str, Any] = {}
     with st.chat_message("assistant"):
         placeholder = st.empty()
         full_response = ""
         try:
-            for chunk in stream_estimation(prompt, call_metrics):
+            for chunk in stream_estimation(prompt, call_metrics, request_id):
                 full_response += chunk
                 placeholder.markdown(full_response + "▍")
             placeholder.markdown(full_response)
             st.session_state.last_metrics = call_metrics or None
         except httpx.HTTPStatusError as exc:
             full_response = describe_http_error(exc.response, sent_chars=len(prompt))
+            full_response += f" (request ID: `{request_id}`)"
             placeholder.error(full_response)
         except httpx.HTTPError as exc:
             full_response = f"Could not reach the estimator at `{STREAM_ENDPOINT}`: {exc}"
@@ -176,6 +186,9 @@ with st.sidebar:
             )
     else:
         st.caption("Send a transcription to see the model, tokens and response time.")
+    if st.session_state.last_request_id:
+        st.caption("Request ID (all API logs for this call carry it):")
+        st.code(st.session_state.last_request_id, language="text")
 
     st.header("CAG context")
     try:
@@ -209,4 +222,5 @@ with st.sidebar:
     if st.button("Clear chat history"):
         st.session_state.messages = []
         st.session_state.last_metrics = None
+        st.session_state.last_request_id = None
         st.rerun()

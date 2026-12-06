@@ -1,5 +1,7 @@
-import structlog
+import logging
 from contextlib import asynccontextmanager
+
+import structlog
 
 from pathlib import Path
 
@@ -8,11 +10,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from app.config import get_settings
+from app.middleware import REQUEST_ID_HEADER, RequestContextMiddleware
 from app.routers import estimations
 
 
 def configure_logging() -> None:
-    """Set up structlog: JSON in production, human-readable in development."""
+    """Set up structlog: JSON in production, human-readable in development.
+
+    Events below ``LOG_LEVEL`` are dropped. ``merge_contextvars`` adds the
+    per-request fields bound by ``RequestContextMiddleware`` (``request_id``,
+    ``method``, ``path``) to every event logged while handling a request.
+    """
     settings = get_settings()
 
     if settings.APP_ENV == "production":
@@ -23,13 +31,13 @@ def configure_logging() -> None:
     structlog.configure(
         processors=[
             structlog.contextvars.merge_contextvars,
-            structlog.stdlib.add_log_level,
+            structlog.processors.add_log_level,
             structlog.processors.TimeStamper(fmt="iso"),
             structlog.processors.StackInfoRenderer(),
             structlog.processors.format_exc_info,
             renderer,
         ],
-        wrapper_class=structlog.stdlib.BoundLogger,
+        wrapper_class=structlog.make_filtering_bound_logger(getattr(logging, settings.LOG_LEVEL)),
         context_class=dict,
         logger_factory=structlog.PrintLoggerFactory(),
         cache_logger_on_first_use=True,
@@ -62,7 +70,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Let browser clients (e.g. static/sse_demo.html) read the request ID.
+    expose_headers=[REQUEST_ID_HEADER],
 )
+# Added last so it is the outermost middleware: the request ID is bound before
+# anything else runs and is on every response, CORS preflights included.
+app.add_middleware(RequestContextMiddleware)
 
 app.include_router(estimations.router)
 
