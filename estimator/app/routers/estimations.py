@@ -58,7 +58,10 @@ async def create_estimation(request: EstimationRequest) -> EstimationResponse:
     )
 
     try:
-        result = generate_estimation(request.transcription, opts)
+        # generate_estimation makes blocking LLM calls (two with two_phase). Running
+        # it on the event loop would freeze every other request, /health included.
+        # to_thread keeps the loop free and copies contextvars (request_id).
+        result = await asyncio.to_thread(generate_estimation, request.transcription, opts)
     except LLMServiceError as exc:
         log.error("estimation_endpoint_error", error=str(exc))
         raise HTTPException(status_code=500, detail=str(exc))

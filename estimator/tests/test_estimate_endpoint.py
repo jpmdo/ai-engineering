@@ -1,9 +1,12 @@
+import asyncio
 from collections.abc import Iterator
 
 import pytest
+import structlog
 from fastapi.testclient import TestClient
 
 from app.context.examples import CANONICAL_EXAMPLES
+from app.middleware import REQUEST_ID_HEADER
 from app.services import llm_service
 
 WELL_FORMED_MD = CANONICAL_EXAMPLES[0].estimation_markdown
@@ -136,3 +139,29 @@ def test_use_examples_false_omits_examples_block(
     system_prompt = call_log[0]["system_prompt"]
     assert "EXAMPLE 1" not in system_prompt
     assert "Reference examples" not in system_prompt
+
+
+def test_llm_call_runs_off_the_event_loop_with_request_id(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The LLM call is blocking: it must run in a worker thread, not on the event
+    loop (which would stall every other request), and keep the request_id."""
+    seen: dict = {}
+
+    def fake(**_: object) -> dict:
+        try:
+            asyncio.get_running_loop()
+            seen["on_event_loop"] = True
+        except RuntimeError:
+            seen["on_event_loop"] = False
+        seen["request_id"] = structlog.contextvars.get_contextvars().get("request_id")
+        return _fake_response()
+
+    monkeypatch.setattr(llm_service, "_invoke_llm", fake)
+    payload = {"transcription": "We need a small CRM with auth, contacts and roles. MVP six weeks."}
+    response = client.post(
+        "/api/v1/estimate", json=payload, headers={REQUEST_ID_HEADER: "estimate-trace-1"}
+    )
+
+    assert response.status_code == 200
+    assert seen == {"on_event_loop": False, "request_id": "estimate-trace-1"}
