@@ -1,111 +1,119 @@
-"""Streamlit chat UI for the estimator.
+"""Streamlit form for the estimator.
 
-Streamlit acts as an HTTP client of the FastAPI service: it POSTs to
-``/api/v1/estimate/stream`` and renders the SSE chunks live with
-``st.write_stream``. The endpoint URL is read from ``ESTIMATOR_API_BASE_URL``
-(loaded from the same ``.env`` as the API), so the same UI works against a
-local uvicorn or against docker-compose.
+Streamlit acts as an HTTP client of the FastAPI service: the form produces a
+typed ``EstimationRequest`` (the same Pydantic model the service uses), POSTs it
+to ``/api/v1/estimate`` and renders the free-text answer. The endpoint URL is
+read from ``ESTIMATOR_API_BASE_URL`` (loaded from the same ``.env`` as the API),
+so the same UI works against a local uvicorn or against docker-compose.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
 
 import httpx
 import streamlit as st
 from dotenv import load_dotenv
+from pydantic import ValidationError
+
+from app.schemas.estimation import (
+    DetailLevel,
+    EstimationRequest,
+    EstimationResponse,
+    OutputFormat,
+    ProjectType,
+)
 
 load_dotenv()
 
 API_BASE_URL = os.getenv("ESTIMATOR_API_BASE_URL", "http://localhost:8000")
-STREAM_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate/stream"
+ESTIMATE_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate"
 
 st.set_page_config(page_title="Software Estimator", page_icon="📊")
 st.title("Software Estimator")
 st.caption(
-    "Paste a meeting transcription. The answer streams token by token from the "
-    "FastAPI service over Server-Sent Events."
+    "Fill in the form below to estimate a software project. "
+    "The service produces a free-text estimation following the chosen format."
 )
 
 
-def stream_estimation(transcription: str) -> Iterator[str]:
-    """POST to the SSE endpoint and yield text chunks as they arrive.
+with st.form("estimation_form", clear_on_submit=False):
+    description = st.text_area(
+        "Project description",
+        height=200,
+        placeholder="Describe the project: goals, key features, constraints…",
+        help="Between 20 and 80000 characters.",
+    )
+    project_type: ProjectType = st.selectbox(
+        "Project type",
+        options=list(ProjectType),
+        index=1,
+        format_func=lambda e: e.value,
+    )
+    detail_level: DetailLevel = st.radio(
+        "Detail level",
+        options=list(DetailLevel),
+        index=1,
+        horizontal=True,
+        format_func=lambda e: e.value,
+    )
+    output_format: OutputFormat = st.selectbox(
+        "Output format",
+        options=list(OutputFormat),
+        index=0,
+        format_func=lambda e: e.value,
+    )
+    submitted = st.form_submit_button("Generate estimation", type="primary")
 
-    Per the SSE spec, a single message with internal newlines is serialised as
-    multiple ``data:`` lines, and the client must join them with ``\\n`` to
-    reconstruct the original payload. A blank line terminates the message.
-    """
-    payload = {"transcription": transcription}
-    with httpx.stream(
-        "POST",
-        STREAM_ENDPOINT,
-        json=payload,
-        timeout=httpx.Timeout(120.0, connect=10.0),
-        headers={"Accept": "text/event-stream"},
-    ) as response:
+
+def _build_request() -> EstimationRequest | None:
+    """Validate the form with the same Pydantic model the service uses."""
+    try:
+        return EstimationRequest(
+            description=description.strip(),
+            project_type=project_type,
+            detail_level=detail_level,
+            output_format=output_format,
+        )
+    except ValidationError as exc:
+        for err in exc.errors():
+            field = ".".join(str(part) for part in err["loc"])
+            st.error(f"**{field}**: {err['msg']}")
+        return None
+
+
+def _call_service(request: EstimationRequest) -> EstimationResponse | None:
+    """POST the typed request and parse the reply into ``EstimationResponse``."""
+    try:
+        response = httpx.post(
+            ESTIMATE_ENDPOINT,
+            json=request.model_dump(mode="json"),
+            timeout=httpx.Timeout(120.0, connect=10.0),
+        )
         response.raise_for_status()
-        current_event = "token"
-        data_lines: list[str] = []
-        for raw_line in response.iter_lines():
-            if raw_line == "":
-                if data_lines:
-                    payload_text = "\n".join(data_lines)
-                    data_lines = []
-                    if current_event == "token":
-                        yield payload_text
-                    elif current_event == "error":
-                        yield f"\n\n[error] {payload_text}"
-                    elif current_event == "done":
-                        return
-                current_event = "token"
-                continue
-            if raw_line.startswith("event:"):
-                current_event = raw_line[6:].strip()
-            elif raw_line.startswith("data:"):
-                # The SSE spec defines exactly one space after `data:` as
-                # framing, not payload — preserve any further whitespace.
-                data_lines.append(
-                    raw_line[6:] if raw_line.startswith("data: ") else raw_line[5:]
-                )
+        return EstimationResponse.model_validate(response.json())
+    except httpx.HTTPStatusError as exc:
+        st.error(f"Service returned {exc.response.status_code}: {exc.response.text}")
+    except httpx.HTTPError as exc:
+        st.error(f"Could not reach the estimator at `{ESTIMATE_ENDPOINT}`: {exc}")
+    except ValidationError as exc:
+        st.error(f"Service response does not match `EstimationResponse`: {exc}")
+    return None
 
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-
-for message in st.session_state.messages:
-    with st.chat_message(message["role"]):
-        st.markdown(message["content"])
-
-if prompt := st.chat_input("Paste your meeting transcription here..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
-    with st.chat_message("user"):
-        st.markdown(prompt)
-
-    with st.chat_message("assistant"):
-        placeholder = st.empty()
-        full_response = ""
-        try:
-            for chunk in stream_estimation(prompt):
-                full_response += chunk
-                placeholder.markdown(full_response + "▍")
-            placeholder.markdown(full_response)
-        except httpx.HTTPError as exc:
-            full_response = f"Could not reach the estimator at `{STREAM_ENDPOINT}`: {exc}"
-            placeholder.error(full_response)
-        response = full_response
-
-    st.session_state.messages.append({"role": "assistant", "content": response})
+if submitted and (estimation_request := _build_request()) is not None:
+    with st.spinner("Calling the estimator service…"):
+        result = _call_service(estimation_request)
+    if result is not None:
+        st.markdown(f"**Prompt version:** `{result.prompt_version}`")
+        st.markdown(result.text)
 
 
 with st.sidebar:
     st.header("Service")
-    st.code(STREAM_ENDPOINT, language="text")
+    st.code(ESTIMATE_ENDPOINT, language="text")
     primary = os.getenv("PRIMARY_MODEL", "gpt-4o-mini")
     fallback = os.getenv("FALLBACK_MODEL", "claude-haiku-4-5-20251001")
     st.markdown(f"**Primary model:** `{primary}`")
     st.markdown(f"**Fallback model:** `{fallback}`")
     st.markdown(f"**Cache TTL:** `{os.getenv('CACHE_TTL', '86400')}s`")
-    if st.button("Clear chat history"):
-        st.session_state.messages = []
-        st.rerun()

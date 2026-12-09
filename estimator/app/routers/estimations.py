@@ -7,9 +7,9 @@ from sse_starlette.sse import EventSourceResponse
 
 from app.dependencies import get_llm_wrapper
 from app.schemas.estimation import (
-    EstimationRequest,
-    EstimationResponse,
     StreamEstimationRequest,
+    TranscriptionEstimationRequest,
+    TranscriptionEstimationResponse,
 )
 from app.services.evaluation import evaluate_estimation_structure
 from app.services.llm_service import (
@@ -25,8 +25,10 @@ log = structlog.get_logger()
 router = APIRouter(prefix="/api/v1", tags=["estimations"])
 
 
-@router.post("/estimate", response_model=EstimationResponse)
-async def create_estimation(request: EstimationRequest) -> EstimationResponse:
+@router.post("/estimate", response_model=TranscriptionEstimationResponse)
+async def create_estimation(
+    request: TranscriptionEstimationRequest,
+) -> TranscriptionEstimationResponse:
     """Receive a meeting transcription and return a software project estimation."""
     opts = GenerationOptions(
         preprocessing=request.preprocessing,
@@ -50,7 +52,7 @@ async def create_estimation(request: EstimationRequest) -> EstimationResponse:
         else None
     )
 
-    return EstimationResponse(**result, validation=validation)
+    return TranscriptionEstimationResponse(**result, validation=validation)
 
 
 @router.post("/estimate/stream")
