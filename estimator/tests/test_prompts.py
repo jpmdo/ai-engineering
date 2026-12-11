@@ -10,7 +10,7 @@ from __future__ import annotations
 import pytest
 from jinja2 import StrictUndefined, TemplateNotFound, UndefinedError
 
-from app.prompts.loader import _env, render_estimation_prompt
+from app.prompts.loader import _env, available_versions, render_estimation_prompt
 from app.schemas.estimation import (
     DetailLevel,
     EstimationRequest,
@@ -30,41 +30,53 @@ def _make_request(**overrides) -> EstimationRequest:
     return EstimationRequest(**base)
 
 
-def test_description_is_rendered_literally_inside_project_description_block() -> None:
+# Every version on disk must honour the same template contract.
+versions = pytest.mark.parametrize("version", available_versions())
+
+
+@versions
+def test_description_is_rendered_literally_inside_project_description_block(version: str) -> None:
     # Braces and tags in user input must come out verbatim, never evaluated by Jinja2
     # (pasted transcriptions or code snippets can contain them).
     description = "UNIQUE-MARKER-12345 scheduling app; keep {{ not_a_var }} and {% if x %} as text."
-    _system, user = render_estimation_prompt(_make_request(description=description))
+    _system, user = render_estimation_prompt(_make_request(description=description), version)
 
     start = user.index("<project_description>") + len("<project_description>")
     end = user.index("</project_description>")
     assert user[start:end].strip() == description
 
 
-def test_phases_table_keyword_appears_only_when_that_format_is_requested() -> None:
+@versions
+def test_phases_table_keyword_appears_only_when_that_format_is_requested(version: str) -> None:
     # Note: "confidence_pct" would be a bad marker here — the table example in
     # examples.j2 contains it, so it appears in every system prompt.
     table_system, _ = render_estimation_prompt(
-        _make_request(output_format=OutputFormat.PHASES_TABLE)
+        _make_request(output_format=OutputFormat.PHASES_TABLE), version
     )
     narrative_system, _ = render_estimation_prompt(
-        _make_request(output_format=OutputFormat.NARRATIVE)
+        _make_request(output_format=OutputFormat.NARRATIVE), version
     )
 
     assert "phases_table" in table_system
     assert "phases_table" not in narrative_system
 
 
-def test_detailed_asks_for_assumptions_per_phase_and_summary_does_not() -> None:
-    detailed_system, _ = render_estimation_prompt(_make_request(detail_level=DetailLevel.DETAILED))
-    summary_system, _ = render_estimation_prompt(_make_request(detail_level=DetailLevel.SUMMARY))
+@versions
+def test_detailed_asks_for_assumptions_per_phase_and_summary_does_not(version: str) -> None:
+    detailed_system, _ = render_estimation_prompt(
+        _make_request(detail_level=DetailLevel.DETAILED), version
+    )
+    summary_system, _ = render_estimation_prompt(
+        _make_request(detail_level=DetailLevel.SUMMARY), version
+    )
 
     assert "list assumptions per phase" in detailed_system.lower()
     assert "list assumptions per phase" not in summary_system.lower()
 
 
-def test_examples_block_is_included_in_system_prompt() -> None:
-    system, user = render_estimation_prompt(_make_request())
+@versions
+def test_examples_block_is_included_in_system_prompt(version: str) -> None:
+    system, user = render_estimation_prompt(_make_request(), version)
     assert "<examples>" in system and "</examples>" in system
     assert "<examples>" not in user
 
@@ -81,3 +93,29 @@ def test_loader_environment_is_strict_and_trims_blocks() -> None:
 def test_unknown_version_raises_template_not_found() -> None:
     with pytest.raises(TemplateNotFound):
         render_estimation_prompt(_make_request(), version="v999")
+
+
+def test_v1_and_v2_are_available() -> None:
+    assert {"v1", "v2"} <= set(available_versions())
+
+
+def _without_intro(system: str) -> str:
+    """Drop the first paragraph (the role) and the optional <tone> block."""
+    body = system.split("\n\n", 1)[1]
+    if body.startswith("<tone>"):
+        body = body.split("</tone>\n\n", 1)[1]
+    return body
+
+
+def test_v2_changes_only_the_tone() -> None:
+    """The deliberate variation is the persona + <tone> block; everything else
+    (rates, format/detail rules, examples, user prompt) is identical, so output
+    differences can be attributed to the tone alone."""
+    request = _make_request()
+    v1_system, v1_user = render_estimation_prompt(request, version="v1")
+    v2_system, v2_user = render_estimation_prompt(request, version="v2")
+
+    assert "<tone>" in v2_system and "<tone>" not in v1_system
+    assert "non-technical founder" in v2_system
+    assert v1_user == v2_user
+    assert _without_intro(v1_system) == _without_intro(v2_system)

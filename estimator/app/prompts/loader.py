@@ -15,6 +15,8 @@ from app.schemas.estimation import EstimationRequest
 
 _BASE_DIR = Path(__file__).resolve().parent
 
+DEFAULT_PROMPT_VERSION = "v1"
+
 _env = Environment(
     loader=FileSystemLoader(_BASE_DIR),
     # A typo in a template variable raises at render time instead of silently
@@ -29,9 +31,21 @@ _env = Environment(
 )
 
 
+def available_versions(use_case: str = "estimation") -> list[str]:
+    """List the prompt versions on disk for a use case, e.g. ``["v1", "v2"]``.
+
+    Read from the filesystem on every call, so dropping a new ``vN/`` folder
+    (with its ``system.j2``) makes it selectable without touching code.
+    """
+    use_case_dir = _BASE_DIR / use_case
+    return sorted(
+        p.name for p in use_case_dir.iterdir() if p.is_dir() and (p / "system.j2").is_file()
+    )
+
+
 def render_estimation_prompt(
     request: EstimationRequest,
-    version: str = "v1",
+    version: str = DEFAULT_PROMPT_VERSION,
 ) -> tuple[str, str]:
     """Render the system and user prompts for the estimation use case.
 

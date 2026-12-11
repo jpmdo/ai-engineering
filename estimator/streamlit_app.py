@@ -16,6 +16,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
+from app.prompts import DEFAULT_PROMPT_VERSION, available_versions
 from app.schemas.estimation import (
     DetailLevel,
     EstimationRequest,
@@ -63,6 +64,14 @@ with st.form("estimation_form", clear_on_submit=False):
         index=0,
         format_func=lambda e: e.value,
     )
+    versions = available_versions()
+    prompt_version: str = st.selectbox(
+        "Prompt version",
+        options=versions,
+        index=versions.index(DEFAULT_PROMPT_VERSION),
+        help="Template folder under app/prompts/estimation/. "
+        "v1: senior estimator tone · v2: plain-language tone for non-technical founders.",
+    )
     submitted = st.form_submit_button("Generate estimation", type="primary")
 
 
@@ -82,12 +91,13 @@ def _build_request() -> EstimationRequest | None:
         return None
 
 
-def _call_service(request: EstimationRequest) -> EstimationResponse | None:
+def _call_service(request: EstimationRequest, version: str) -> EstimationResponse | None:
     """POST the typed request and parse the reply into ``EstimationResponse``."""
     try:
         response = httpx.post(
             ESTIMATE_ENDPOINT,
             json=request.model_dump(mode="json"),
+            params={"prompt_version": version},
             timeout=httpx.Timeout(120.0, connect=10.0),
         )
         response.raise_for_status()
@@ -103,7 +113,7 @@ def _call_service(request: EstimationRequest) -> EstimationResponse | None:
 
 if submitted and (estimation_request := _build_request()) is not None:
     with st.spinner("Calling the estimator service…"):
-        result = _call_service(estimation_request)
+        result = _call_service(estimation_request, prompt_version)
     if result is not None:
         st.markdown(f"**Prompt version:** `{result.prompt_version}`")
         st.markdown(result.text)

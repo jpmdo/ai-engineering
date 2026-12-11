@@ -117,3 +117,37 @@ def test_llm_failure_returns_502_without_leaking_the_error(
     response = client.post("/api/v1/estimate", json=VALID_PAYLOAD)
     assert response.status_code == 502
     assert response.json() == {"detail": "Upstream LLM call failed"}
+
+
+def test_prompt_version_defaults_to_v1(client: TestClient, fake_wrapper: FakeWrapper) -> None:
+    response = client.post("/api/v1/estimate", json=VALID_PAYLOAD)
+    assert response.json()["prompt_version"] == "v1"
+    assert "<tone>" not in fake_wrapper.calls[0]["system_prompt"]
+
+
+def test_prompt_version_v2_query_param_selects_v2_template(
+    client: TestClient, fake_wrapper: FakeWrapper
+) -> None:
+    response = client.post("/api/v1/estimate?prompt_version=v2", json=VALID_PAYLOAD)
+    assert response.status_code == 200
+    assert response.json()["prompt_version"] == "v2"
+    assert "<tone>" in fake_wrapper.calls[0]["system_prompt"]
+
+
+def test_unknown_prompt_version_returns_422_listing_available_versions(
+    client: TestClient, fake_wrapper: FakeWrapper
+) -> None:
+    response = client.post("/api/v1/estimate?prompt_version=v999", json=VALID_PAYLOAD)
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert "v999" in detail and "v1" in detail and "v2" in detail
+    assert fake_wrapper.calls == []
+
+
+@pytest.mark.parametrize("bad", ["../v1", "latest", "V1", "v1/../v2", ""])
+def test_malformed_prompt_version_returns_422(
+    client: TestClient, fake_wrapper: FakeWrapper, bad: str
+) -> None:
+    response = client.post("/api/v1/estimate", params={"prompt_version": bad}, json=VALID_PAYLOAD)
+    assert response.status_code == 422
+    assert fake_wrapper.calls == []

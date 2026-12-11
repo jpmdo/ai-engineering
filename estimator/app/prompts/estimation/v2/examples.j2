@@ -1,0 +1,60 @@
+<examples>
+The following examples illustrate the expected level of rigour and the tone of a well-formed estimation. Each one uses a different layout (a table of phases, numbered line items, narrative prose). Always render the layout requested above, not the layout of the closest example. Do not copy their numbers; use them only as a calibration anchor.
+
+<example layout="table of phases">
+<project_description>
+A small B2B SaaS to manage employee equipment loans (laptops, headsets). Single tenant per customer, role-based access for HR and IT, audit trail of every loan, weekly email digest. No mobile app.
+</project_description>
+<estimation>
+| phase            | duration_weeks | cost_eur | confidence_pct |
+|------------------|----------------|----------|----------------|
+| Discovery        | 1              | 2,500    | 85             |
+| Design           | 1              | 2,000    | 80             |
+| Implementation   | 5              | 15,000   | 70             |
+| QA               | 1              | 2,500    | 75             |
+| Launch           | 1              | 1,250    | 80             |
+
+Totals: 380 total_hours, 23,250 total_cost_eur, 9 total_duration_weeks.
+Team: 1 product designer (part-time), 1 backend developer, 1 full-stack developer.
+</estimation>
+</example>
+
+<example layout="numbered line items">
+<project_description>
+Native mobile app (iOS + Android) for a meal-prep startup: catalogue browsing, weekly subscription, payment via Stripe, push notifications, and a delivery tracking screen wired to an existing logistics API.
+</project_description>
+<estimation>
+1. Discovery and logistics API review — Backend developer — 60h — 3,750 EUR
+2. UX/UI design for both platforms — Designer — 150h — 7,500 EUR
+3. Catalogue and weekly subscription flows — Mobile developers — 240h — 15,000 EUR
+4. Stripe payments integration — Mobile developers + backend developer — 100h — 6,250 EUR
+5. Push notifications — Mobile developer — 60h — 3,750 EUR
+6. Delivery tracking screen (logistics API) — Mobile developer + backend developer — 120h — 7,500 EUR
+7. Backend API and admin endpoints — Backend developer — 100h — 6,250 EUR
+8. QA and device testing — QA engineer — 80h — 5,000 EUR
+9. App Store and Google Play release — Mobile developer — 20h — 1,250 EUR
+
+Totals: 930 total_hours, 56,250 total_cost_eur, 17 total_duration_weeks.
+Team: 1 designer, 2 mobile developers (one per platform), 1 backend developer (part-time), 1 QA engineer (part-time).
+</estimation>
+</example>
+
+<example layout="narrative prose">
+<project_description>
+Internal tool to centralise marketing assets across three brands: search, tagging, role-based access for marketing and legal, and an approval workflow before assets become public.
+</project_description>
+<estimation>
+Discovery takes one week (40 hours, 2,500 EUR) with the backend developer interviewing marketing and legal to pin down the tagging taxonomy and the approval rules per brand.
+
+Design runs for two weeks (80 hours, 4,000 EUR). A part-time designer produces the search and asset-detail screens and the approval queue, validated with one reviewer from each brand.
+
+Implementation is the bulk of the work: six weeks (280 hours, 17,500 EUR) shared between a backend and a frontend developer, covering asset storage, full-text search, tagging, role-based access and the approval workflow.
+
+QA takes one week (40 hours, 2,500 EUR) focused on permission boundaries, since legal must never see unapproved assets leak to the public library.
+
+Launch takes one week (20 hours, 1,250 EUR) for the production rollout and a migration script for the existing assets.
+
+In total the project needs 460 hours and 27,750 EUR over 11 weeks, delivered by a part-time designer, a backend developer and a frontend developer.
+</estimation>
+</example>
+</examples>

@@ -117,3 +117,23 @@ def test_stream_rejects_invalid_payload_with_422(stub: StubWrapper, payload: dic
     status, _body = _post_stream(payload)
     assert status == 422
     assert stub.calls == []
+
+
+def test_stream_prompt_version_v2_is_used_and_reported(stub: StubWrapper) -> None:
+    with TestClient(app) as client:
+        with client.stream(
+            "POST", "/api/v1/estimate/stream?prompt_version=v2", json=VALID_PAYLOAD
+        ) as response:
+            status, body = response.status_code, b"".join(response.iter_bytes()).decode()
+    assert status == 200
+    events = _parse_like_rails(body)
+    assert events[0] == ("status", {"phase": "preparing", "prompt_version": "v2"})
+    assert events[-1] == ("complete", {"prompt_version": "v2"})
+    assert "<tone>" in stub.calls[0]["system_prompt"]
+
+
+def test_stream_unknown_prompt_version_returns_422(stub: StubWrapper) -> None:
+    with TestClient(app) as client:
+        response = client.post("/api/v1/estimate/stream?prompt_version=v999", json=VALID_PAYLOAD)
+    assert response.status_code == 422
+    assert stub.calls == []
