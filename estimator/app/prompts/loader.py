@@ -7,8 +7,10 @@ is built in from day one: switching prompts is a string change at the call site
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
+import structlog
 from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from app.schemas.estimation import EstimationRequest
@@ -16,6 +18,10 @@ from app.schemas.estimation import EstimationRequest
 _BASE_DIR = Path(__file__).resolve().parent
 
 DEFAULT_PROMPT_VERSION = "v1"
+
+# Hex digest prefix logged per prompt: 16 hex chars = 64 bits, short enough to
+# read in logs and collision-free in practice.
+_HASH_PREFIX_LEN = 16
 
 _env = Environment(
     loader=FileSystemLoader(_BASE_DIR),
@@ -29,6 +35,11 @@ _env = Environment(
     autoescape=False,
     keep_trailing_newline=True,
 )
+
+
+def prompt_hash(text: str) -> str:
+    """Short, stable SHA-256 fingerprint of a rendered prompt."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:_HASH_PREFIX_LEN]
 
 
 def available_versions(use_case: str = "estimation") -> list[str]:
@@ -69,4 +80,22 @@ def render_estimation_prompt(
     }
     system = _env.get_template(f"estimation/{version}/system.j2").render(**context)
     user = _env.get_template(f"estimation/{version}/user.j2").render(**context)
+
+    # Hashes only, never the content: the user prompt carries client data.
+    # - system_sha256 identifies the template variant (version + format + detail),
+    #   so logs can be grouped by the exact prompt that produced an answer.
+    # - user_sha256 identifies the exact input, so a log line can be matched to a
+    #   prompt re-rendered locally from the same request.
+    structlog.get_logger().info(
+        "prompt_rendered",
+        use_case="estimation",
+        prompt_version=version,
+        output_format=context["output_format"],
+        detail_level=context["detail_level"],
+        reference_projects=len(request.reference_projects or []),
+        system_sha256=prompt_hash(system),
+        user_sha256=prompt_hash(user),
+        system_chars=len(system),
+        user_chars=len(user),
+    )
     return system, user

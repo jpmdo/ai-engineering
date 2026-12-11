@@ -9,8 +9,14 @@ from __future__ import annotations
 
 import pytest
 from jinja2 import StrictUndefined, TemplateNotFound, UndefinedError
+from structlog.testing import capture_logs
 
-from app.prompts.loader import _env, available_versions, render_estimation_prompt
+from app.prompts.loader import (
+    _env,
+    available_versions,
+    prompt_hash,
+    render_estimation_prompt,
+)
 from app.schemas.estimation import (
     DetailLevel,
     EstimationRequest,
@@ -157,3 +163,49 @@ def test_reference_projects_are_looped_inside_their_block(version: str) -> None:
 def test_no_reference_block_when_absent_or_empty(version: str, refs: list | None) -> None:
     _system, user = render_estimation_prompt(_make_request(reference_projects=refs), version)
     assert "<reference_projects>" not in user
+
+
+def _render_and_capture(request: EstimationRequest, version: str = "v1") -> tuple[dict, str, str]:
+    with capture_logs() as logs:
+        system, user = render_estimation_prompt(request, version)
+    events = [e for e in logs if e["event"] == "prompt_rendered"]
+    assert len(events) == 1, "exactly one prompt_rendered event per render"
+    return events[0], system, user
+
+
+@versions
+def test_render_emits_prompt_rendered_event_with_version_and_hashes(version: str) -> None:
+    event, system, user = _render_and_capture(_make_request(), version)
+    assert event["log_level"] == "info"
+    assert event["prompt_version"] == version
+    assert event["system_sha256"] == prompt_hash(system)
+    assert event["user_sha256"] == prompt_hash(user)
+    assert len(event["system_sha256"]) == 16
+    assert event["reference_projects"] == 0
+
+
+def test_rendered_event_never_contains_prompt_content() -> None:
+    request = _make_request(
+        description="SECRET-CLIENT-DETAIL build a payroll tool for a bank.",
+        reference_projects=[
+            {"name": "SECRET-REF-NAME", "description": "SECRET-REF-SCOPE internal ledger."}
+        ],
+    )
+    event, _system, _user = _render_and_capture(request)
+    assert event["reference_projects"] == 1
+    assert "SECRET" not in repr(event)
+
+
+def test_system_hash_tracks_template_variant_and_user_hash_tracks_input() -> None:
+    a, _, _ = _render_and_capture(_make_request(description="First project to estimate here."))
+    b, _, _ = _render_and_capture(_make_request(description="Second project to estimate here."))
+    c, _, _ = _render_and_capture(_make_request(output_format=OutputFormat.NARRATIVE))
+    d, _, _ = _render_and_capture(_make_request(), version="v2")
+    # Same template variant, different input: system hash stable, user hash differs.
+    assert a["system_sha256"] == b["system_sha256"]
+    assert a["user_sha256"] != b["user_sha256"]
+    # A different format or version is a different system prompt.
+    assert len({a["system_sha256"], c["system_sha256"], d["system_sha256"]}) == 3
+    # Deterministic across renders.
+    again, _, _ = _render_and_capture(_make_request(description="First project to estimate here."))
+    assert (again["system_sha256"], again["user_sha256"]) == (a["system_sha256"], a["user_sha256"])

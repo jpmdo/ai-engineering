@@ -5,6 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import get_settings
+from app.middleware import RequestIDMiddleware
 from app.routers import estimations
 
 
@@ -60,6 +61,10 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Added last so it is the outermost middleware: the id is bound before CORS and
+# routing run, and every response (errors and 422s included) carries the header.
+app.add_middleware(RequestIDMiddleware)
 
 app.include_router(estimations.router)
 
