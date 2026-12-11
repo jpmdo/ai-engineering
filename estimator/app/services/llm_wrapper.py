@@ -4,16 +4,16 @@ and structured logging to every LLM call in the estimator.
 Design notes
 ------------
 - The wrapper exposes two primitives: ``complete()`` (blocking, full response) and
-  ``complete_stream()`` (yields chunks). Higher-level orchestration (preprocessing,
-  validation, prompt building) stays in ``llm_service.py``.
+  ``complete_stream()`` (yields chunks). Prompt building lives in ``app/prompts``
+  (versioned Jinja2 templates) and the routers orchestrate the call.
 - The Router is configured with two deployments under the same ``model_name``
   ("estimator") so LiteLLM can switch from primary to fallback transparently.
   When the caller overrides the model per-request (Session 2 live demos), we
   bypass the Router and call ``litellm.completion`` directly with explicit
   credentials — that path has no fallback by design.
 - The cache key includes the full system prompt and the generation knobs, so any
-  Session 2 toggle (preprocessing, num_examples, ACTIVE_OUTPUT_PROMPT) implicitly
-  invalidates the cache without manual flushing.
+  change to the rendered prompt (template version, output format, detail level)
+  implicitly invalidates the cache without manual flushing.
 """
 
 from __future__ import annotations
