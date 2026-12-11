@@ -61,6 +61,8 @@ def render_estimation_prompt(
         "project_type": request.project_type.value,
         "detail_level": request.detail_level.value,
         "output_format": request.output_format.value,
+        # Always present (None when absent) so StrictUndefined never trips on it.
+        "reference_projects": request.reference_projects,
         # Lets templates include siblings of the same version (e.g. examples.j2)
         # without hardcoding "v1" in the path.
         "prompt_version": version,

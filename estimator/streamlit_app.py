@@ -12,12 +12,14 @@ from __future__ import annotations
 import os
 
 import httpx
+import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from pydantic import ValidationError
 
 from app.prompts import DEFAULT_PROMPT_VERSION, available_versions
 from app.schemas.estimation import (
+    MAX_REFERENCE_PROJECTS,
     DetailLevel,
     EstimationRequest,
     EstimationResponse,
@@ -29,6 +31,15 @@ load_dotenv()
 
 API_BASE_URL = os.getenv("ESTIMATOR_API_BASE_URL", "http://localhost:8000")
 ESTIMATE_ENDPOINT = f"{API_BASE_URL.rstrip('/')}/api/v1/estimate"
+
+REFERENCE_COLUMNS = [
+    "name",
+    "description",
+    "project_type",
+    "total_hours",
+    "total_cost_eur",
+    "duration_weeks",
+]
 
 st.set_page_config(page_title="Software Estimator", page_icon="📊")
 st.title("Software Estimator")
@@ -72,7 +83,68 @@ with st.form("estimation_form", clear_on_submit=False):
         help="Template folder under app/prompts/estimation/. "
         "v1: senior estimator tone · v2: plain-language tone for non-technical founders.",
     )
+    with st.expander("Reference projects (optional)"):
+        st.caption(
+            f"Up to {MAX_REFERENCE_PROJECTS} similar past projects to calibrate the "
+            "estimation. Name and description are required; actuals are optional. "
+            "Empty rows are ignored."
+        )
+        reference_table: pd.DataFrame = st.data_editor(
+            pd.DataFrame(columns=REFERENCE_COLUMNS).astype(
+                {
+                    "name": "string",
+                    "description": "string",
+                    "project_type": "string",
+                    "total_hours": "Int64",
+                    "total_cost_eur": "Float64",
+                    "duration_weeks": "Int64",
+                }
+            ),
+            num_rows="dynamic",
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "name": st.column_config.TextColumn("Name", max_chars=120),
+                "description": st.column_config.TextColumn(
+                    "Description", max_chars=2000, width="large"
+                ),
+                "project_type": st.column_config.SelectboxColumn(
+                    "Type", options=[t.value for t in ProjectType]
+                ),
+                "total_hours": st.column_config.NumberColumn("Hours", min_value=1, step=1),
+                "total_cost_eur": st.column_config.NumberColumn(
+                    "Cost (EUR)", min_value=1, format="%.0f"
+                ),
+                "duration_weeks": st.column_config.NumberColumn("Weeks", min_value=1, step=1),
+            },
+            key="reference_projects",
+        )
     submitted = st.form_submit_button("Generate estimation", type="primary")
+
+
+def _reference_rows(table: pd.DataFrame) -> list[dict] | None:
+    """Turn the editor table into plain dicts: blanks become None, empty rows are dropped."""
+    rows = []
+    for record in table.to_dict("records"):
+        row = {
+            key: (
+                None if pd.isna(value) or (isinstance(value, str) and not value.strip()) else value
+            )
+            for key, value in record.items()
+        }
+        if any(value is not None for value in row.values()):
+            rows.append(row)
+    return rows or None
+
+
+def _field_label(loc: tuple) -> str:
+    """Readable field path: ('reference_projects', 1, 'name') -> 'Reference project 2 → name'."""
+    if loc and loc[0] == "reference_projects":
+        if len(loc) >= 2 and isinstance(loc[1], int):
+            rest = " → ".join(str(part) for part in loc[2:])
+            return f"Reference project {loc[1] + 1}" + (f" → {rest}" if rest else "")
+        return "Reference projects"
+    return ".".join(str(part) for part in loc)
 
 
 def _build_request() -> EstimationRequest | None:
@@ -83,11 +155,11 @@ def _build_request() -> EstimationRequest | None:
             project_type=project_type,
             detail_level=detail_level,
             output_format=output_format,
+            reference_projects=_reference_rows(reference_table),
         )
     except ValidationError as exc:
         for err in exc.errors():
-            field = ".".join(str(part) for part in err["loc"])
-            st.error(f"**{field}**: {err['msg']}")
+            st.error(f"**{_field_label(err['loc'])}**: {err['msg']}")
         return None
 
 

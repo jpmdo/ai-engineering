@@ -29,6 +29,30 @@ class OutputFormat(str, Enum):
     NARRATIVE = "narrative"
 
 
+MAX_REFERENCE_PROJECTS = 5
+
+
+class ReferenceProject(BaseModel):
+    """A similar past project, used as calibration context for the estimation.
+
+    Only ``name`` and ``description`` are required; the actuals are optional so a
+    project can be referenced even when its final numbers are not known.
+    """
+
+    name: str = Field(min_length=1, max_length=120, description="Short project name.")
+    description: str = Field(
+        min_length=10,
+        max_length=2000,
+        description="What was built: scope, key features, constraints.",
+    )
+    project_type: ProjectType | None = Field(
+        default=None, description="Category of the past project, if known."
+    )
+    total_hours: int | None = Field(default=None, gt=0, description="Actual hours spent.")
+    total_cost_eur: float | None = Field(default=None, gt=0, description="Actual cost in EUR.")
+    duration_weeks: int | None = Field(default=None, gt=0, description="Actual duration.")
+
+
 class EstimationRequest(BaseModel):
     """Typed payload sent by the Streamlit form or the Rails backend."""
 
@@ -42,6 +66,11 @@ class EstimationRequest(BaseModel):
     project_type: ProjectType = Field(description="Coarse-grained project category.")
     detail_level: DetailLevel = Field(description="How deep the estimation should go.")
     output_format: OutputFormat = Field(description="Shape of the rendered estimation.")
+    reference_projects: list[ReferenceProject] | None = Field(
+        default=None,
+        max_length=MAX_REFERENCE_PROJECTS,
+        description="Optional similar past projects to calibrate the estimation against.",
+    )
 
 
 class EstimationResponse(BaseModel):

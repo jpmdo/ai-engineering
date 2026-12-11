@@ -151,3 +151,29 @@ def test_malformed_prompt_version_returns_422(
     response = client.post("/api/v1/estimate", params={"prompt_version": bad}, json=VALID_PAYLOAD)
     assert response.status_code == 422
     assert fake_wrapper.calls == []
+
+
+def test_reference_projects_reach_the_user_message(
+    client: TestClient, fake_wrapper: FakeWrapper
+) -> None:
+    payload = {
+        **VALID_PAYLOAD,
+        "reference_projects": [
+            {"name": "REF-GAMMA asset tool", "description": "Asset library with approvals."}
+        ],
+    }
+    response = client.post("/api/v1/estimate", json=payload)
+    assert response.status_code == 200
+    assert "REF-GAMMA asset tool" in fake_wrapper.calls[0]["user_message"]
+    assert "REF-GAMMA" not in fake_wrapper.calls[0]["system_prompt"]
+
+
+def test_too_many_reference_projects_returns_422(
+    client: TestClient, fake_wrapper: FakeWrapper
+) -> None:
+    ref = {"name": "Past project", "description": "Something similar we built."}
+    response = client.post(
+        "/api/v1/estimate", json={**VALID_PAYLOAD, "reference_projects": [ref] * 6}
+    )
+    assert response.status_code == 422
+    assert fake_wrapper.calls == []

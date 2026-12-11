@@ -119,3 +119,41 @@ def test_v2_changes_only_the_tone() -> None:
     assert "non-technical founder" in v2_system
     assert v1_user == v2_user
     assert _without_intro(v1_system) == _without_intro(v2_system)
+
+
+REFERENCES = [
+    {
+        "name": "REF-ALPHA agency CRM",
+        "description": "Contacts and deals pipeline for a 10-person agency.",
+        "project_type": "web_saas",
+        "total_hours": 420,
+        "total_cost_eur": 26250,
+        "duration_weeks": 10,
+    },
+    {"name": "REF-BETA lettings portal", "description": "Tenant applications with uploads."},
+]
+
+
+@versions
+def test_reference_projects_are_looped_inside_their_block(version: str) -> None:
+    system, user = render_estimation_prompt(_make_request(reference_projects=REFERENCES), version)
+
+    start = user.index("<reference_projects>")
+    end = user.index("</reference_projects>")
+    block = user[start:end]
+    assert '<reference_project index="1">' in block
+    assert '<reference_project index="2">' in block
+    assert "REF-ALPHA agency CRM" in block and "REF-BETA lettings portal" in block
+    assert "Actual hours: 420" in block and "26,250 EUR" in block
+    # Optional actuals only render when provided.
+    beta = block[block.index('index="2"') :]
+    assert "Actual hours" not in beta and "Type:" not in beta
+    # Per-request context goes in the user prompt, never in the system prompt.
+    assert "REF-ALPHA" not in system
+
+
+@versions
+@pytest.mark.parametrize("refs", [None, []])
+def test_no_reference_block_when_absent_or_empty(version: str, refs: list | None) -> None:
+    _system, user = render_estimation_prompt(_make_request(reference_projects=refs), version)
+    assert "<reference_projects>" not in user
