@@ -1,7 +1,7 @@
 [project]
 name = "estimator"
 version = "0.1.0"
-description = "AI-powered software estimation service using Cache Augmented Generation architecture"
+description = "AI-powered software estimation service with typed input and versioned Jinja2 prompts"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

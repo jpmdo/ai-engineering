@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 The monorepo currently contains two projects:
 
-- `estimator/` — FastAPI service implementing CAG (Cache Augmented Generation) with a Redis exact-match cache. This was the original project and most of the document below refers to it; commands assume `cd estimator` unless stated otherwise.
+- `estimator/` — FastAPI service that estimates software projects with an LLM: typed request, versioned Jinja2 prompts (few-shot examples inlined, i.e. CAG), LiteLLM wrapper with provider fallback and a Redis exact-match cache. Most of the document below refers to it; commands assume `cd estimator` unless stated otherwise.
 - `estimator-web/` — Rails 8 frontend + business backend (Postgres + Tailwind + Hotwire). Development-only docker setup; production is out of scope. See `estimator-web/README.md` for its own commands.
 
 A root-level `docker-compose.yml` orchestrates both via the `include:` directive (Compose v2.20+). Running `docker compose up` from the repo root brings up all 4 services (`estimator`, `redis`, `estimator-web`, `postgres`) on a shared network so Rails can call the FastAPI estimator at `http://estimator:8000`.
@@ -41,61 +41,62 @@ uv run ruff format .
 docker compose up --build
 ```
 
-Service listens on `http://localhost:8000`; `/docs` (Swagger) and `/redoc` are enabled. Health probe at `GET /health`. Main API endpoint is `POST /api/v1/estimate`.
+Service listens on `http://localhost:8000`; `/docs` (Swagger) and `/redoc` are enabled. Health probe at `GET /health`. Endpoints: `POST /api/v1/estimate` (blocking) and `POST /api/v1/estimate/stream` (SSE). `estimator/README.md` documents the full API contract.
 
 ## Architecture
 
-The estimator is a FastAPI service implementing **Cache Augmented Generation (CAG)**: reference estimations are inlined as static text inside the system prompt — no vector store, no retrieval step. This is a deliberate first-stage choice; later modules will migrate to RAG.
+Request flow (both endpoints):
 
-Request flow:
-
-1. `app/routers/estimations.py` — `POST /api/v1/estimate` accepts an `EstimationRequest` (transcription + optional knobs: `preprocessing`, `example_format`, `num_examples`, `use_examples`, `model`, `max_tokens`, `thinking_budget`, `evaluate`).
-2. `app/services/llm_service.py::generate_estimation` — builds a `GenerationOptions`, optionally runs `extract_requirements` for two-phase preprocessing, builds the system prompt (`build_system_prompt`), and dispatches to either `_call_openai` or `_call_anthropic` based on `LLM_PROVIDER`. Returns a dict with `estimation`, `model`, `provider`, `usage`, `finish_reason`, `latency_ms`, `preprocessing`, `extracted_requirements`.
-3. `app/services/evaluation.py::evaluate_estimation_structure` — pure regex/parsing pass that produces a `StructureCheck` (sections present, breakdown sums match declared totals, `finish_reason` ok, `score`, `issues`).
-4. The router merges the LLM result with the validation and returns `EstimationResponse`.
+1. `app/routers/estimations.py` receives an `EstimationRequest` (`app/schemas/estimation.py`): `description` (20–80000 chars), `project_type`, `detail_level` and `output_format` enums, optional `reference_projects` (max 5). Optional query param `?prompt_version=vN` (default `v1`), validated by the `get_prompt_version` dependency: it must match `^v\d+$` and exist on disk, otherwise 422.
+2. `app/prompts/loader.py::render_estimation_prompt(request, version)` renders `app/prompts/estimation/<version>/{system,user}.j2` and returns `(system, user)`. It also logs a `prompt_rendered` event.
+3. `app/services/llm_wrapper.py::LLMWrapper` (`complete` / `complete_stream`) sends them as separate `system` and `user` messages via LiteLLM: `PRIMARY_MODEL` with fallback to `FALLBACK_MODEL`, exact-match Redis cache in front.
+4. `/estimate` returns `EstimationResponse(text, prompt_version)`; `/estimate/stream` emits SSE events.
 
 Key design points future changes should respect:
 
-- **Provider abstraction lives in one file** (`llm_service.py`). Both branches return the same dict shape (`estimation`, `model`, `provider`, `finish_reason`, `usage`) so the router stays provider-agnostic. Keep that contract when adding providers.
-- **Settings are a cached singleton** via `app/config.py::get_settings` (`@lru_cache`). Pydantic Settings runs a `model_validator` that requires the API key matching `LLM_PROVIDER` to be set — changing provider also requires changing the key. Because of the cache, **any change to `.env` requires restarting uvicorn** (a `--reload` is not enough; the singleton is module-scoped).
-- **CAG examples** live in `app/context/examples.py`. The single source of truth is `CANONICAL_EXAMPLES: list[CanonicalExample]`; the three formatters (`_format_markdown`, `_format_json`, `_format_narrative`) derive their output from it. `estimation_markdown` is precomputed per example so the Markdown rendering stays byte-for-byte stable. When this graduates to RAG, this module is the seam to replace.
-- **Pricing assumptions** (62.50 EUR/h dev, 50 EUR/h designer) live in `build_system_prompt`. Edit there, not in examples. Each canonical example must satisfy `sum_h == total_hours` and `sum_c == total_cost` (a unit test enforces this).
-- **Output prompt switch**: `llm_service.py` defines `PROMPT_OUTPUT_BASIC` and `PROMPT_OUTPUT_STRUCTURED`; the `ACTIVE_OUTPUT_PROMPT` line picks one. The Session 2 live demo flips this constant on the fly.
-- **`thinking_budget` is Anthropic-only** — for OpenAI it is logged as a warning and ignored. The Anthropic wrapper auto-pads `max_tokens` so it stays above the budget.
-- **Logging** is `structlog`, configured in `lifespan` (`main.py`): JSON in `production`, console in dev. Use `structlog.get_logger()` rather than stdlib `logging`.
+- **Prompts are versioned folders.** `system.j2` holds the role, rates, `{% if %}` blocks per `output_format` and `detail_level`, and includes `examples.j2` via a path built from `prompt_version` (never hardcode `v1`). `user.j2` wraps the description in `<project_description>` and loops over `reference_projects` (per-request data goes in the user prompt, never the system prompt). v2 differs from v1 only in the role paragraph and a `<tone>` block. A new `vN/` folder is picked up automatically by `available_versions()`.
+- **Jinja2 environment**: `StrictUndefined`, `trim_blocks`, `lstrip_blocks`, `autoescape=False`. User text is interpolated verbatim, never evaluated. With references absent the rendered prompts must stay byte-identical (keeps the cache stable).
+- **Pricing assumptions** (62.50 EUR/h dev, 50 EUR/h designer) live in `system.j2`. The few-shot examples in `examples.j2` (one per output format) must add up at those rates. Don't use `phases_table` in the examples: the template tests assert it only appears when that format is requested.
+- **SSE contract is fixed by the Rails client** (`estimator-web/app/javascript/controllers/form_loading_controller.js`): events `status` `{phase, prompt_version}`, `token` `{chunk}`, `complete` `{prompt_version}`, `error` `{message}`, each with JSON data, frames separated by `\n\n`. That is why `EventSourceResponse` is created with `sep="\n"` (sse-starlette defaults to `\r\n`). `tests/test_estimate_stream.py` parses the stream exactly like that JS.
+- **Errors**: LLM failures return 502 `"Upstream LLM call failed"` (the Rails `client.rb` maps 502) and never leak the provider error. `/estimate` is a plain `def` because the wrapper is blocking (FastAPI runs it in the threadpool); the stream pulls chunks with `asyncio.to_thread`.
+- **Settings are a cached singleton** via `app/config.py::get_settings` (`@lru_cache`). The validator requires at least one of `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`. Because of the cache, **any change to `.env` requires restarting uvicorn**.
+- **Logging** is `structlog`, configured in `lifespan` (`main.py`): JSON in `production`, console in dev. Use `structlog.get_logger()`. `prompt_rendered` logs version, knobs, lengths and 16-hex SHA-256 hashes of system and user — never prompt content (it carries client data). `app/middleware.py::RequestIDMiddleware` (pure ASGI, outermost) binds a `request_id` into `structlog.contextvars` and echoes it in `X-Request-ID`.
+- **Tests** mock the LLM with `app.dependency_overrides[get_llm_wrapper]`. `tests/conftest.py` no-ops `configure_logging` during tests: the lifespan's `cache_logger_on_first_use=True` would otherwise make `structlog.testing.capture_logs` assertions depend on test order.
 
 ## How to compare in live demos
 
-The endpoint is built to support side-by-side comparisons without code changes. The `usage`, `latency_ms`, `finish_reason` and `validation.score` fields in the response are the projected metrics during sessions.
+The query param and the request fields allow side-by-side comparisons without code changes:
 
 ```bash
-TRANS=$(jq -Rs . < estimator/app/fixtures/long_transcription.txt)
+DESC=$(jq -Rs . < estimator/app/fixtures/long_transcription.txt)
 
-# Three preprocessing modes
-for MODE in none inline_cleaning two_phase; do
-  curl -s localhost:8000/api/v1/estimate -H 'Content-Type: application/json' \
-    -d "{\"transcription\": $TRANS, \"preprocessing\":\"$MODE\"}" \
-    | jq "{mode:\"$MODE\", score:.validation.score, latency_ms, usage}"
+# Same request, prompt v1 vs v2 (tone)
+for V in v1 v2; do
+  curl -s "localhost:8000/api/v1/estimate?prompt_version=$V" -H 'Content-Type: application/json' \
+    -d "{\"description\": $DESC, \"project_type\": \"web_saas\", \"detail_level\": \"summary\", \"output_format\": \"narrative\"}" \
+    | jq -r '"--- \(.prompt_version)\n\(.text)"'
 done
 
-# Number of CAG examples (rendimiento decreciente)
-for N in 0 1 3 5; do
+# Same request, three output formats
+for F in phases_table line_items narrative; do
   curl -s localhost:8000/api/v1/estimate -H 'Content-Type: application/json' \
-    -d "{\"transcription\": $TRANS, \"num_examples\": $N}" \
-    | jq "{n: $N, input_tokens: .usage.input_tokens, latency_ms, score: .validation.score}"
+    -d "{\"description\": $DESC, \"project_type\": \"web_saas\", \"detail_level\": \"medium\", \"output_format\": \"$F\"}" \
+    | jq -r '.text' | head -20
 done
 ```
 
-The full session script lives in `estimator/docs/session-2-guide.md`.
+Each render's `prompt_rendered` log line shows which template variant ran (`system_sha256`).
 
 ## Configuration
 
 `.env` (copied from `.env.example`) drives everything via `pydantic-settings`. Notable vars:
 
-- `LLM_PROVIDER` — `openai` (default) or `anthropic`.
-- `LLM_MODEL` — model id passed straight through to the SDK (e.g. `gpt-4o-mini`, `claude-...`).
-- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — only the one matching `LLM_PROVIDER` is required.
+- `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` — at least one is required; the fallback model may need the other provider's key.
+- `PRIMARY_MODEL` (default `gpt-4o-mini`) / `FALLBACK_MODEL` (default `claude-haiku-4-5-20251001`), `LLM_TIMEOUT`, `LLM_RETRIES`.
+- `REDIS_URL` (compose overrides it to `redis://redis:6379`), `CACHE_TTL`. If Redis is down the cache is skipped (`cache_get_failed` / `cache_set_failed`) and requests still succeed.
+- `ESTIMATOR_API_BASE_URL` — where `streamlit_app.py` sends requests.
 - `APP_ENV` — `development` | `staging` | `production` (controls log renderer).
+- `LLM_PROVIDER`, `LLM_MODEL`, `LOG_LEVEL` are Session 2 leftovers: still parsed by `config.py` but read by nothing.
 
 ## Docker
 
@@ -112,7 +113,7 @@ cp .env.example .env
 docker compose up --build           # http://localhost:3000, healthcheck /up
 
 # Together with the FastAPI estimator (shared network)
-cd /Users/antonioperez/projects/ia/ai-engineering
+cd ..                               # repo root
 docker compose up --build           # 4 services on one network
 ```
 
